@@ -29,10 +29,10 @@ function Install-ClaudeAccess {
     $TunnelPort   = '22201'
     $TunnelKey    = '-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACD+mgvzY0RfA7HEV44GMD3kkDfQx7p0g8I8bBH6mM5BuQAAAKCOVneRjlZ3
-kQAAAAtzc2gtZWQyNTUxOQAAACD+mgvzY0RfA7HEV44GMD3kkDfQx7p0g8I8bBH6mM5BuQ
-AAAEBy0HOPAN5+DSckVoJCCmDKqQYqLuig228VqMFVgjGzjf6aC/NjRF8DscRXjgYwPeSQ
-N9DHunSDwjxsEfqYzkG5AAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA3LTEyMzUB
+QyNTUxOQAAACCqUmOg8vm1bQDTLcBJLD6VDJO87aWiMPoVNwRqDjNVWgAAAKDI/GHXyPxh
+1wAAAAtzc2gtZWQyNTUxOQAAACCqUmOg8vm1bQDTLcBJLD6VDJO87aWiMPoVNwRqDjNVWg
+AAAEArDYbZRfCdciuLgBjtI3OiWmLUPD8X3iejkDKAl6g02apSY6Dy+bVtANMtwEksPpUM
+k7ztpaIw+hU3BGoOM1VaAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA3LTEyNDIB
 -----END OPENSSH PRIVATE KEY-----'
     $RelayUser    = 'claudetunnel'
     $TunnelTask   = 'ClaudeAccess-Tunnel'
@@ -136,34 +136,20 @@ if ($S.tsInstalled) {
 # 3. Остановить OpenSSH: это закрывает все сеансы Claude
 if (Get-Service -Name sshd -ErrorAction SilentlyContinue) { Invoke-Step 'OpenSSH: остановка службы' { Stop-Service -Name sshd -Force } }
 
-# 4. Пользователь claude вместе с его папкой
+# 4. Пользователь claude (его папка убирается в шаге 6б, когда OpenSSH уже возвращён)
+$profSid = $null; $profPath = $null
 if ($S.userCreated) {
     $acc = Get-LocalUser -Name $U -ErrorAction SilentlyContinue
     if ($acc) {
-        $sid = $acc.SID.Value
+        $profSid = $acc.SID.Value
+        $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$profSid'" -ErrorAction SilentlyContinue
+        if ($prof) { $profPath = $prof.LocalPath }
         Invoke-Step "процессы пользователя $U" {
             Get-Process -IncludeUserName -ErrorAction SilentlyContinue |
                 Where-Object { $_.UserName -and ($_.UserName -split '\\')[-1] -eq $U } |
                 Stop-Process -Force -ErrorAction SilentlyContinue
         }
-        Invoke-Step "папка пользователя $U" {
-            # Windows отпускает профиль не сразу после остановки процессов: пробуем до 3 минут.
-            $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'"
-            $path = if ($prof) { $prof.LocalPath } else { $null }
-            $until = (Get-Date).AddMinutes(3)
-            while ($true) {
-                Start-Sleep -Seconds 5
-                try {
-                    $prof = Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$sid'"
-                    if ($prof) { $prof | Remove-CimInstance }
-                    if ($path -and (Test-Path $path)) { Remove-Item $path -Recurse -Force }
-                    break
-                } catch {
-                    if ((Get-Date) -gt $until) { throw "$($_.Exception.Message) (папка $path)" }
-                }
-            }
-        }
-        Invoke-Step "пользователь $U" { Remove-LocalUser -SID $sid }
+        Invoke-Step "пользователь $U" { Remove-LocalUser -SID $profSid }
     }
 }
 
@@ -208,6 +194,42 @@ if ($S.sshPre) {
         Invoke-Step 'OpenSSH: запись в реестре' { if (Test-Path 'HKLM:\SOFTWARE\OpenSSH') { Remove-Item 'HKLM:\SOFTWARE\OpenSSH' -Recurse -Force } }
     } else {
         Invoke-Step 'OpenSSH: оболочка по умолчанию' { Remove-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -ErrorAction SilentlyContinue }
+    }
+}
+
+# 6б. Папка пользователя claude. Если в него входили по SSH, Windows часто держит его профиль до перезагрузки:
+# пробуем 30 секунд, а если не вышло, папку удалит одноразовое задание при следующем включении ПК.
+if ($profSid) {
+    $until = (Get-Date).AddSeconds(30)
+    while ($true) {
+        try {
+            $ErrorActionPreference = 'Stop'
+            Get-CimInstance -ClassName Win32_UserProfile -Filter "SID='$profSid'" | Remove-CimInstance
+            if ($profPath -and (Test-Path $profPath)) { Remove-Item $profPath -Recurse -Force }
+            $ErrorActionPreference = 'Continue'
+            Write-Log "ok      папка пользователя $U"
+            break
+        } catch {
+            $ErrorActionPreference = 'Continue'
+            if ((Get-Date) -lt $until) { Start-Sleep -Seconds 5; continue }
+            try {
+                $profTask = 'ClaudeAccess-ProfileCleanup-' + ($profSid -split '-')[-1]
+                $boot = @"
+`$ProgressPreference = 'SilentlyContinue'
+Get-CimInstance Win32_UserProfile -Filter "SID='$profSid'" | Remove-CimInstance -ErrorAction SilentlyContinue
+if (Test-Path '$profPath') { Remove-Item '$profPath' -Recurse -Force -ErrorAction SilentlyContinue }
+Add-Content -Path '$LogPath' -Encoding UTF8 -Value "`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  после перезагрузки: папка $profPath удалена: `$(-not (Test-Path '$profPath'))"
+Unregister-ScheduledTask -TaskName '$profTask' -Confirm:`$false
+"@
+                $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($boot))
+                $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
+                $who = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+                Register-ScheduledTask -TaskName $profTask -Action $act -Trigger (New-ScheduledTaskTrigger -AtStartup) `
+                    -Principal $who -Description 'ClaudeAccess: удалит папку пользователя claude после перезагрузки' -Force -ErrorAction Stop | Out-Null
+                Write-Log "позже   папка пользователя $U ($profPath): Windows держит её до перезагрузки, удалится сама при следующем включении ПК"
+            } catch { Write-Log "ОШИБКА  папка пользователя $U ($profPath): $($_.Exception.Message)" }
+            break
+        }
     }
 }
 
