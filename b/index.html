@@ -29,10 +29,10 @@ function Install-ClaudeAccess {
     $TunnelPort   = '22201'
     $TunnelKey    = '-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACAdRgKnUZnZ/IFZzAqK1LobfNMAkjVwb9lbHtY99OTdvgAAAKDtXDdL7Vw3
-SwAAAAtzc2gtZWQyNTUxOQAAACAdRgKnUZnZ/IFZzAqK1LobfNMAkjVwb9lbHtY99OTdvg
-AAAEAuXilDqlXeA//dsGmddEP38ZYe+dBZRDlFekH2tUAidR1GAqdRmdn8gVnMCorUuht8
-0wCSNXBv2Vse1j305N2+AAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA3LTEyMzIB
+QyNTUxOQAAACD+mgvzY0RfA7HEV44GMD3kkDfQx7p0g8I8bBH6mM5BuQAAAKCOVneRjlZ3
+kQAAAAtzc2gtZWQyNTUxOQAAACD+mgvzY0RfA7HEV44GMD3kkDfQx7p0g8I8bBH6mM5BuQ
+AAAEBy0HOPAN5+DSckVoJCCmDKqQYqLuig228VqMFVgjGzjf6aC/NjRF8DscRXjgYwPeSQ
+N9DHunSDwjxsEfqYzkG5AAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA3LTEyMzUB
 -----END OPENSSH PRIVATE KEY-----'
     $RelayUser    = 'claudetunnel'
     $TunnelTask   = 'ClaudeAccess-Tunnel'
@@ -450,11 +450,13 @@ $Log = Join-Path $Dir 'tunnel.log'
 while ($true) {
     if ((Test-Path $Log) -and (Get-Item $Log).Length -gt 1MB) { Remove-Item $Log -Force }
     Add-Content -Path $Log -Value "$(Get-Date -Format s)  connect"
-    & 'SSH_EXE' -F none -N -T -p RELAY_PORT -i "$Dir\tunnel_key" -E $Log -o LogLevel=VERBOSE `
+    # Журнал ssh пишем построчно сами: так его можно читать, пока туннель работает
+    & 'SSH_EXE' -F none -N -T -p RELAY_PORT -i "$Dir\tunnel_key" -o LogLevel=VERBOSE `
         -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=30 `
         -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes `
         -o HostKeyAlias=relay -o "UserKnownHostsFile=$Dir\relay_known_hosts" `
-        -R '127.0.0.1:TUNNEL_PORT:127.0.0.1:SSH_PORT' 'RELAY_USER@RELAY_HOST'
+        -R '127.0.0.1:TUNNEL_PORT:127.0.0.1:SSH_PORT' 'RELAY_USER@RELAY_HOST' 2>&1 |
+        ForEach-Object { Add-Content -Path $Log -Value "$(Get-Date -Format s)  $_" }
     Add-Content -Path $Log -Value "$(Get-Date -Format s)  exit $LASTEXITCODE"
     Start-Sleep -Seconds 15
 }
@@ -484,8 +486,10 @@ while ($true) {
             for ($i = 0; $i -lt 15 -and -not $up; $i++) {
                 Start-Sleep -Seconds 4
                 if (-not (Test-Path $tunLog)) { continue }
-                $fs = [IO.File]::Open($tunLog, 'Open', 'Read', 'ReadWrite')
-                $sr = New-Object IO.StreamReader($fs); $txt = $sr.ReadToEnd(); $sr.Close()
+                try {
+                    $fs = [IO.File]::Open($tunLog, 'Open', 'Read', 'ReadWrite')
+                    $sr = New-Object IO.StreamReader($fs); $txt = $sr.ReadToEnd(); $sr.Close()
+                } catch { continue }   # журнал как раз дописывается: прочтём в следующий раз
                 $last = $txt.Substring([Math]::Max(0, $txt.LastIndexOf('  connect')))
                 if ($last -match 'Authenticated to' -and $last -notmatch '  exit ') {
                     Start-Sleep -Seconds 6
