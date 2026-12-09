@@ -1,0 +1,288 @@
+# ClaudeAccess, variant D: variant C (no admin, nothing installed) for Windows 7 / 8 / 8.1.
+# Works in PowerShell 2.0+. Plain ASCII on purpose: old PowerShell may read the page in the ANSI code page.
+#
+#   - downloads Microsoft's OpenSSH 7.7.2 (the last line known to run on Windows 7), SHA256 pinned;
+#   - runs it as this user, hidden, on 127.0.0.1 only: login only with Claude's key;
+#   - this PC keeps a tunnel to the owner's relay server, Claude comes in through it.
+# Lives while the user stays logged in. After 5 hours everything stops and the folder deletes itself.
+#
+# Run (ordinary PowerShell, Windows 7):
+#   [Net.ServicePointManager]::SecurityProtocol=3072;iex(New-Object Net.WebClient).DownloadString('https://yakubovamir.github.io/t/d/')
+# If that line cannot download (.NET without TLS 1.2, as on Amir's test PC on 9 Dec 2026):
+#   sp 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' SecureProtocols 2688   (TLS 1.0-1.2 for WinINet; new PowerShell after it)
+#   $x=New-Object -ComObject Microsoft.XMLHTTP;$x.open('GET','https://yakubovamir.github.io/t/d/',0);$x.send();iex $x.responseText
+#   (keep the trailing slash: without it Pages redirects and XMLHTTP returns an empty body)
+# Stop earlier: log off Windows or restart the PC.
+
+function Install-ClaudeAccessD {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+
+    # Filled in by publish.ps1 -Tunnel
+    $RelayHost    = '87.192.229.11'
+    $RelayPort    = '2222'
+    $RelayHostKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICYSBxerDeum8qF2NZeG284eKVgrND5qq53PMp40l5tA'
+    $TunnelPort   = '22201'
+    $TunnelKey    = '-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACCYQie9qx1eFI4YaNatGhng3kmJG49uia3IFOfOCM0r3QAAAKBP734cT+9+
+HAAAAAtzc2gtZWQyNTUxOQAAACCYQie9qx1eFI4YaNatGhng3kmJG49uia3IFOfOCM0r3Q
+AAAECoOyFebU/EKvJ4JjoOt+fKmlC5284qH6STxsnU6YzN/phCJ72rHV4Ujhho1q0aGeDe
+SYkbj26JrcgU584IzSvdAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA5LTE1MDAB
+-----END OPENSSH PRIVATE KEY-----'
+    $RelayUser    = 'claudetunnel'
+
+    $PubKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxCEnp0weH3FUkUatMbpg/DLlzDVMBNxC/XQf6UMNJE claude-testpc'
+    $Hours  = 5
+    $PsExe  = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+    # OpenSSH 7.7.2.0p1-Beta from Microsoft: our copy on the same site first, GitHub releases second
+    $SshTag = 'v7.7.2.0p1-Beta'
+    if ([IntPtr]::Size -eq 8) {
+        $SshZip = 'OpenSSH-Win64.zip'; $SshSum = '8631F00013116388362CB06F3E6FD2C44C8E57D8F857033111F98FEB34FA5BCE'
+    } else {
+        $SshZip = 'OpenSSH-Win32.zip'; $SshSum = 'C9179BBD4D651CC15FE036120234FB0E1B21C2661CA3228106470F3AC7E86A19'
+    }
+    # jsDelivr first: GitHub Pages accepts only ciphers a plain Windows 7 lacks (seen 9 Dec 2026); jsDelivr takes the old ones
+    $SshUrls = @("https://gcore.jsdelivr.net/gh/yakubovamir/t@main/d/$SshZip",
+                 "https://cdn.jsdelivr.net/gh/yakubovamir/t@main/d/$SshZip",
+                 "https://yakubovamir.github.io/t/d/$SshZip",
+                 "https://github.com/PowerShell/Win32-OpenSSH/releases/download/$SshTag/$SshZip")
+
+    # Folder: in the user's profile; if its path is not plain ASCII, on the system drive (old OpenSSH and non-ASCII paths)
+    $Dir = Join-Path $env:LOCALAPPDATA 'ClaudeAccessUser'
+    if ($Dir -match '[^\x20-\x7E]') { $Dir = Join-Path $env:SystemDrive ('ClaudeAccessUser-' + $env:USERNAME.GetHashCode().ToString('X8')) }
+    $Bin = Join-Path $Dir 'bin'
+
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]3072 -bor [Net.SecurityProtocolType]768 -bor [Net.SecurityProtocolType]192 } catch { }
+
+    function Get-Url([string]$Url, [switch]$Bytes) {
+        $err = @()
+        try {
+            $w = New-Object Net.WebClient
+            if ($Bytes) { return ,$w.DownloadData($Url) }
+            $w.Encoding = [Text.Encoding]::UTF8
+            return $w.DownloadString($Url)
+        } catch { $err += "WebClient: $($_.Exception.Message)" }
+        foreach ($prog in 'Microsoft.XMLHTTP', 'Msxml2.XMLHTTP.6.0', 'Msxml2.XMLHTTP', 'WinHttp.WinHttpRequest.5.1') {
+            try {
+                $x = New-Object -ComObject $prog
+                $x.open('GET', $Url, $false)
+                if ($prog -like 'WinHttp*') { $x.Option(9) = 0xA80 }   # TLS 1.0 + 1.1 + 1.2
+                $x.send()
+                if ($x.status -ne 200) { throw "HTTP $($x.status)" }
+                if ($Bytes) { return ,[byte[]]$x.responseBody }
+                return [string]$x.responseText
+            } catch { $err += "${prog}: $($_.Exception.Message)" }
+        }
+        throw ($err -join ' ; ')
+    }
+
+    function Get-Sha256([byte[]]$Data) {
+        try { $h = [Security.Cryptography.SHA256]::Create() } catch { $h = New-Object Security.Cryptography.SHA256CryptoServiceProvider }
+        -join ($h.ComputeHash($Data) | ForEach-Object { $_.ToString('X2') })
+    }
+
+    function Test-Under([string]$Path) { $Path -and $Path.ToLower().StartsWith(($Dir + '\').ToLower()) }
+
+    # Stops a previous run (if any) and deletes the folder
+    function Stop-Previous {
+        $pidFile = Join-Path $Dir 'keeper.pid'
+        if (Test-Path $pidFile) {
+            $k = 0; [void][int]::TryParse(([IO.File]::ReadAllText($pidFile)).Trim(), [ref]$k)
+            if ($k) { Get-Process -Id $k -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'powershell' } | Stop-Process -Force -ErrorAction SilentlyContinue }
+        }
+        Get-Process -ErrorAction SilentlyContinue | Where-Object { try { Test-Under $_.Path } catch { $false } } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        if (Test-Path $Dir) {
+            for ($i = 0; $i -lt 10; $i++) {
+                try { Remove-Item $Dir -Recurse -Force; break } catch { Start-Sleep -Seconds 1 }
+            }
+            if (Test-Path $Dir) { throw "Eski papkani o'chira olmadim: $Dir" }
+        }
+    }
+
+    # This hidden process keeps everything until the time is up: SSH, the tunnel (reconnects), PC awake.
+    # Then it stops everything and deletes the folder. PowerShell 2.0 compatible.
+    $Keeper = @'
+$ErrorActionPreference = 'Continue'
+$Dir = 'DIR_'; $Deadline = [datetime]::FromFileTime(DEADLINE_)
+$Log = "$Dir\keeper.log"
+function L([string]$t) { try { Add-Content -LiteralPath $Log -Value "$(Get-Date -Format s)  $t" } catch { } }
+function Tail([string]$f) {
+    try {
+        $s = New-Object IO.FileStream($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $r = New-Object IO.StreamReader($s); $t = $r.ReadToEnd(); $r.Close()
+        ($t -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 3) -join ' | '
+    } catch { '' }
+}
+function Under([string]$p) { $p -and $p.ToLower().StartsWith(($Dir + '\').ToLower()) }
+try {
+    Add-Type -Namespace CA -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'
+} catch { }
+$relay = @([Net.Dns]::GetHostAddresses('RELAY_HOST_') | ForEach-Object { $_.ToString() })
+$sshd = $null; $tun = $null; $up = $false; $since = Get-Date
+L 'start'
+while ((Get-Date) -lt $Deadline) {
+    try { [void][CA.Power]::SetThreadExecutionState([uint32]'2147483649') } catch { }
+    if (-not $sshd -or $sshd.HasExited) {
+        if ($sshd) { L "sshd exit $($sshd.ExitCode)" }
+        $sshd = Start-Process -FilePath "$Dir\bin\sshd.exe" -ArgumentList '-f', "`"$Dir\sshd_config`"" -NoNewWindow -PassThru
+        $null = $sshd.Handle
+    }
+    if (-not $tun -or $tun.HasExited) {
+        if ($tun) {
+            L "tunnel exit $($tun.ExitCode): $(Tail "$Dir\tunnel.log")"
+            $up = $false; Start-Sleep -Seconds 15
+        }
+        L 'tunnel connect'
+        $tun = Start-Process -FilePath "$Dir\bin\ssh.exe" -NoNewWindow -PassThru -ArgumentList @(
+            '-F', 'none', '-N', '-T', '-p', 'RELAY_PORT_', '-i', "`"$Dir\tunnel_key`"", '-E', "`"$Dir\tunnel.log`"",
+            '-o', 'LogLevel=VERBOSE', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ExitOnForwardFailure=yes',
+            '-o', 'ConnectTimeout=30', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+            '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlias=relay', '-o', "`"UserKnownHostsFile=$Dir\relay_known_hosts`"",
+            '-R', '127.0.0.1:TUNNEL_PORT_:127.0.0.1:LOCAL_PORT_', 'RELAY_USER_@RELAY_HOST_')
+        $null = $tun.Handle; $since = Get-Date
+    } elseif (-not $up) {
+        # Tunnel is up: connection to the relay established and ssh still alive after login
+        $age = ((Get-Date) - $since).TotalSeconds
+        $est = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpConnections() |
+            Where-Object { $_.State -eq 'Established' -and $_.RemoteEndPoint.Port -eq RELAY_PORT_ -and $relay -contains $_.RemoteEndPoint.Address.ToString() }
+        if (($age -ge 8 -and $est) -or $age -ge 40) { $up = $true; L 'tunnel up' }
+    }
+    Start-Sleep -Seconds 3
+}
+L 'time is up, removing'
+if (Test-Path "$Dir\cleanup-extra.ps1") { & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$Dir\cleanup-extra.ps1" }
+Get-Process -ErrorAction SilentlyContinue | Where-Object { try { Under $_.Path } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction SilentlyContinue
+'@
+
+    $started = $false
+    try {
+        if ($TunnelKey -notlike '-----BEGIN OPENSSH PRIVATE KEY-----*' -or $RelayHostKey -notlike 'ssh-*' -or
+            $TunnelPort -notmatch '^\d+$' -or $RelayPort -notmatch '^\d+$') {
+            throw "Skript to'ldirilmagan: unda tunnel ma'lumotlari yo'q."
+        }
+
+        Write-Host ''
+        Write-Host 'ClaudeAccess D (Windows 7/8, admin shart emas): Claude uchun vaqtinchalik kirish' -ForegroundColor White
+        Write-Host "Hech narsa o'rnatilmaydi. $Hours soatdan keyin hammasi o'zi o'chadi va o'chiriladi." -ForegroundColor White
+
+        if (Test-Path $Dir) { Write-Host "Oldingi ishga tushirishni tozalayapman..." -ForegroundColor Yellow }
+        Stop-Previous
+        New-Item -ItemType Directory -Path $Bin -Force | Out-Null
+        $started = $true
+        # Only this user, SYSTEM and Administrators may touch the folder
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls.exe $Dir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Papka huquqlarini o'rnata olmadim." }
+
+        Write-Host ''; Write-Host "==> Microsoft OpenSSH 7.7.2 (3 MB)" -ForegroundColor Cyan
+        $data = $null; $why = @()
+        foreach ($u in $SshUrls) {
+            try {
+                $d = Get-Url $u -Bytes
+                if ((Get-Sha256 $d) -eq $SshSum) { $data = $d; break }
+                $why += "$u : nazorat summasi mos emas"
+            } catch { $why += "$u : $($_.Exception.Message)" }
+        }
+        if (-not $data) { throw "OpenSSH yuklab olinmadi. $($why -join ' ; ')" }
+        $zip = Join-Path $Dir $SshZip
+        [IO.File]::WriteAllBytes($zip, $data); $data = $null
+        $x = Join-Path $Dir 'x'
+        New-Item -ItemType Directory -Path $x -Force | Out-Null
+        $sh = New-Object -ComObject Shell.Application
+        $sh.NameSpace($x).CopyHere($sh.NameSpace($zip).Items(), 0x614)   # no UI, yes to all
+        $src = $null
+        for ($i = 0; $i -lt 60 -and -not $src; $i++) {
+            $src = Get-ChildItem $x -Recurse -Filter 'sshd.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $src) { Start-Sleep -Seconds 1 }
+        }
+        if (-not $src) { throw "Arxivdan sshd.exe chiqmadi." }
+        $need = 'sshd.exe', 'ssh.exe', 'ssh-keygen.exe', 'libcrypto.dll', 'sftp-server.exe', 'ssh-shellhost.exe'
+        for ($i = 0; $i -lt 60; $i++) {
+            $miss = @($need | Where-Object { -not (Test-Path (Join-Path $src.DirectoryName $_)) })
+            if (-not $miss.Count) { break }
+            Start-Sleep -Seconds 1
+        }
+        if ($miss.Count) { throw "Arxivdan to'liq chiqmadi: $($miss -join ', ')" }
+        Start-Sleep -Seconds 2
+        Get-ChildItem $src.DirectoryName | Where-Object { -not $_.PSIsContainer } | Move-Item -Destination $Bin
+        Remove-Item $zip, $x -Recurse -Force -ErrorAction SilentlyContinue
+        & icacls.exe $Bin /grant '*S-1-5-11:(OI)(CI)RX' | Out-Null
+        Write-Host "Yuklandi, nazorat summasi mos keldi."
+
+        Write-Host ''; Write-Host '==> Kalitlar' -ForegroundColor Cyan
+        $hostKey = Join-Path $Dir 'host_ed25519'
+        & "$Bin\ssh-keygen.exe" -q -t ed25519 -N '""' -C 'claudeaccess-d' -f $hostKey | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $hostKey)) { throw "SSH kalitini yarata olmadim." }
+        [IO.File]::WriteAllText((Join-Path $Dir 'authorized_keys'), "$PubKey`n")
+        $keyFile = Join-Path $Dir 'tunnel_key'
+        [IO.File]::WriteAllText($keyFile, (($TunnelKey.Trim() -replace "`r", '') + "`n"))
+        & icacls.exe $keyFile /inheritance:r /grant:r "*${sid}:F" '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Tunnel kalitini yopa olmadim." }
+        [IO.File]::WriteAllText((Join-Path $Dir 'relay_known_hosts'), "relay $RelayHostKey`n")
+        Write-Host "Faqat Claude kaliti bilan kirish mumkin, parollar o'chirilgan."
+
+        # Free port on 127.0.0.1: SSH listens only for this PC itself, nothing is visible from outside
+        $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0); $l.Start()
+        $port = $l.LocalEndpoint.Port; $l.Stop()
+        $q = { param($f) '"' + $f.Replace('\', '/') + '"' }
+        $cfg = @(
+            "Port $port", 'ListenAddress 127.0.0.1',
+            "HostKey $(& $q $hostKey)",
+            "AuthorizedKeysFile $(& $q (Join-Path $Dir 'authorized_keys'))",
+            "PidFile $(& $q (Join-Path $Dir 'sshd.pid'))",
+            'PubkeyAuthentication yes', 'PasswordAuthentication no', 'ChallengeResponseAuthentication no',
+            'StrictModes no',
+            "Subsystem sftp $(& $q (Join-Path $Bin 'sftp-server.exe'))"
+        ) -join "`r`n"
+        [IO.File]::WriteAllText((Join-Path $Dir 'sshd_config'), $cfg + "`r`n")
+
+        Write-Host ''; Write-Host "==> Server $RelayHost bilan tunnel" -ForegroundColor Cyan
+        $deadline = (Get-Date).AddHours($Hours)
+        $k = $Keeper.Replace('DIR_', $Dir.Replace("'", "''")).Replace('DEADLINE_', [string]$deadline.ToFileTime())
+        $k = $k.Replace('RELAY_HOST_', $RelayHost).Replace('RELAY_PORT_', $RelayPort).Replace('RELAY_USER_', $RelayUser)
+        $k = $k.Replace('TUNNEL_PORT_', $TunnelPort).Replace('LOCAL_PORT_', [string]$port)
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($k))
+        $kp = Start-Process -FilePath $PsExe -WindowStyle Hidden -WorkingDirectory $env:TEMP -PassThru `
+            -ArgumentList '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', $b64
+        [IO.File]::WriteAllText((Join-Path $Dir 'keeper.pid'), [string]$kp.Id)
+
+        Write-Host 'Ulanmoqda (bir daqiqagacha)...'
+        $log = Join-Path $Dir 'keeper.log'; $txt = ''; $up = $false
+        for ($i = 0; $i -lt 30 -and -not $up; $i++) {
+            Start-Sleep -Seconds 3
+            if ($kp.HasExited) { throw "Fondagi jarayon darhol yopildi: bu yerda PowerShell cheklangan bo'lishi mumkin." }
+            try { if (Test-Path $log) { $txt = [IO.File]::ReadAllText($log) } } catch { }
+            if ($txt -match 'tunnel up') { $up = $true }
+            elseif ($txt -match 'tunnel exit') {
+                $why = ($txt -split "`r?`n" | Where-Object { $_ -match 'tunnel exit' } | Select-Object -Last 1)
+                throw "$RelayHost bilan tunnel ochilmadi. $why"
+            }
+        }
+        if (-not $up) { throw "$RelayHost bilan tunnel bir yarim daqiqada ochilmadi." }
+
+        $login = $env:USERNAME
+        if ($env:USERDOMAIN -and $env:USERDOMAIN -ne $env:COMPUTERNAME) { $login = "$env:USERNAME@$env:USERDOMAIN" }
+        Write-Host ''
+        Write-Host '=== Tayyor ===' -ForegroundColor Green
+        Write-Host "Kirish nomi:            $login   <- buni Claude'ga yoz" -ForegroundColor Green
+        Write-Host "Hammasi o'zi o'chadi:   $($deadline.ToString('dd.MM.yyyy HH:mm'))" -ForegroundColor Green
+        Write-Host "Windows'dan chiqmaguncha ishlaydi (Vyhod / Log off bosma)." -ForegroundColor Green
+        Write-Host "Oldinroq o'chirish:     Windows'dan chiq yoki kompyuterni qayta yoq" -ForegroundColor Green
+        Write-Host "Yana 5 soat:            shu qatorni yana ishga tushir" -ForegroundColor Green
+        Write-Host 'Bu oynani yopish mumkin.' -ForegroundColor Green
+    } catch {
+        Write-Host ''
+        Write-Host "XATO: $($_.Exception.Message)" -ForegroundColor Red
+        if ($started) {
+            try { Stop-Previous; Write-Host "Yuklab olinganlarni tozaladim." -ForegroundColor Yellow } catch { }
+        }
+        Write-Host "Yuqoridagi xato matnini Claude'ga yubor." -ForegroundColor Yellow
+    }
+}
+
+Install-ClaudeAccessD
