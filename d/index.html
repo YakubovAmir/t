@@ -8,8 +8,10 @@
 #
 # Run (ordinary PowerShell, Windows 7):
 #   [Net.ServicePointManager]::SecurityProtocol=3072;iex(New-Object Net.WebClient).DownloadString('https://yakubovamir.github.io/t/d/')
-# If that line cannot download (old TLS):
-#   $x=New-Object -Com Msxml2.XMLHTTP;$x.open('GET','https://yakubovamir.github.io/t/d/',0);$x.send();iex $x.responseText
+# If that line cannot download (.NET without TLS 1.2, as on Amir's test PC on 9 Dec 2026):
+#   sp 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' SecureProtocols 2688   (TLS 1.0-1.2 for WinINet; new PowerShell after it)
+#   $x=New-Object -ComObject Microsoft.XMLHTTP;$x.open('GET','https://yakubovamir.github.io/t/d/',0);$x.send();iex $x.responseText
+#   (keep the trailing slash: without it Pages redirects and XMLHTTP returns an empty body)
 # Stop earlier: log off Windows or restart the PC.
 
 function Install-ClaudeAccessD {
@@ -23,10 +25,10 @@ function Install-ClaudeAccessD {
     $TunnelPort   = '22201'
     $TunnelKey    = '-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACC9AZ+1fSc/sLVMKji4te1h+hcJxRIGXpr4rW9fxLkGLwAAAKA0uEjrNLhI
-6wAAAAtzc2gtZWQyNTUxOQAAACC9AZ+1fSc/sLVMKji4te1h+hcJxRIGXpr4rW9fxLkGLw
-AAAEDvZAhEXs7DqSLcPUj4TTqzKK+4nusILuQPeA3biLAcJL0Bn7V9Jz+wtUwqOLi17WH6
-FwnFEgZemvitb1/EuQYvAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA5LTEzNDUB
+QyNTUxOQAAACCzPsKGq7K+vGTRFU+2HIryHFEu55F/02VKKVQADctRCAAAAKAnFCTKJxQk
+ygAAAAtzc2gtZWQyNTUxOQAAACCzPsKGq7K+vGTRFU+2HIryHFEu55F/02VKKVQADctRCA
+AAAEAN3afs6n3rhjCa5yKvD0djYLbqrvEqOB3IihUbRW8Hh7M+woarsr68ZNEVT7YcivIc
+US7nkX/TZUopVAANy1EIAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA5LTE0NDkB
 -----END OPENSSH PRIVATE KEY-----'
     $RelayUser    = 'claudetunnel'
 
@@ -59,7 +61,7 @@ FwnFEgZemvitb1/EuQYvAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA5LTEzNDUB
             $w.Encoding = [Text.Encoding]::UTF8
             return $w.DownloadString($Url)
         } catch { $err += "WebClient: $($_.Exception.Message)" }
-        foreach ($prog in 'Msxml2.XMLHTTP.6.0', 'Msxml2.XMLHTTP', 'WinHttp.WinHttpRequest.5.1') {
+        foreach ($prog in 'Microsoft.XMLHTTP', 'Msxml2.XMLHTTP.6.0', 'Msxml2.XMLHTTP', 'WinHttp.WinHttpRequest.5.1') {
             try {
                 $x = New-Object -ComObject $prog
                 $x.open('GET', $Url, $false)
