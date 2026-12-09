@@ -25,10 +25,10 @@ function Install-ClaudeAccessD {
     $TunnelPort   = '22201'
     $TunnelKey    = '-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACCzPsKGq7K+vGTRFU+2HIryHFEu55F/02VKKVQADctRCAAAAKAnFCTKJxQk
-ygAAAAtzc2gtZWQyNTUxOQAAACCzPsKGq7K+vGTRFU+2HIryHFEu55F/02VKKVQADctRCA
-AAAEAN3afs6n3rhjCa5yKvD0djYLbqrvEqOB3IihUbRW8Hh7M+woarsr68ZNEVT7YcivIc
-US7nkX/TZUopVAANy1EIAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA5LTE0NDkB
+QyNTUxOQAAACDM3zI4kmbq4mRqLz4vIPNEYrFmSv1KzaAd3O9xLJsyowAAAKCnqjglp6o4
+JQAAAAtzc2gtZWQyNTUxOQAAACDM3zI4kmbq4mRqLz4vIPNEYrFmSv1KzaAd3O9xLJsyow
+AAAEDLDc2o+r4zL6rUvpEXGpj5fTVTXuiT4DFrn8yPeWu2AMzfMjiSZuriZGovPi8g80Ri
+sWZK/UrNoB3c73EsmzKjAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA5LTE0NTkB
 -----END OPENSSH PRIVATE KEY-----'
     $RelayUser    = 'claudetunnel'
 
@@ -43,7 +43,10 @@ US7nkX/TZUopVAANy1EIAAAAHGNsYXVkZWFjY2Vzcy1iLTIwMjYxMjA5LTE0NDkB
     } else {
         $SshZip = 'OpenSSH-Win32.zip'; $SshSum = 'C9179BBD4D651CC15FE036120234FB0E1B21C2661CA3228106470F3AC7E86A19'
     }
-    $SshUrls = @("https://yakubovamir.github.io/t/d/$SshZip",
+    # jsDelivr first: GitHub Pages accepts only ciphers a plain Windows 7 lacks (seen 9 Dec 2026); jsDelivr takes the old ones
+    $SshUrls = @("https://gcore.jsdelivr.net/gh/yakubovamir/t@main/d/$SshZip",
+                 "https://cdn.jsdelivr.net/gh/yakubovamir/t@main/d/$SshZip",
+                 "https://yakubovamir.github.io/t/d/$SshZip",
                  "https://github.com/PowerShell/Win32-OpenSSH/releases/download/$SshTag/$SshZip")
 
     # Folder: in the user's profile; if its path is not plain ASCII, on the system drive (old OpenSSH and non-ASCII paths)
