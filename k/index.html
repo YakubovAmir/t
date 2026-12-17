@@ -7,6 +7,8 @@
 # переписка тоже сохраняется, при следующем запуске её можно продолжить. Всё лежит в %LOCALAPPDATA%\ClaudeChat.
 # /forget — стереть с компьютера и ключ, и переписку (набрать, когда закончил работу на чужом ПК).
 # Платится с баланса API (platform.claude.com -> Billing), не из подписки claude.ai.
+# Ключ может лежать прямо в этом скрипте, зашифрованный паролем владельца (publish.ps1 -Chat -Key): тогда на новом
+# ПК вместо ключа спрашивается пароль. Открытого ключа здесь нет никогда: сайт публичный.
 
 $ClaudeChatSystem = @'
 Ты — Claude. С тобой переписываются из окна PowerShell на компьютере с Windows; твой ответ печатается в консоли как обычный текст.
@@ -14,6 +16,9 @@ $ClaudeChatSystem = @'
 Не используй разметку Markdown: ни заголовков с #, ни **жирного**, ни таблиц. Списки — обычными строками: 1. 2. 3. или дефисами.
 Код давай целиком, в блоке ``` ... ```, чтобы его можно было скопировать командой /code.
 '@
+
+# Ключ под паролем. Пусто — на сайте ключа нет. Заполняет только publish.ps1 -Chat -Key при выкладке.
+$ClaudeChatVault = 'v1:600000:E4jbsbAK7OCIo/66xuQJ4g==:Ij9lw7CmARxGaTYZhTtgcQ==:WvB6q5vbmRexG5nsI4vpwcXmnb9GCK7r+MNaagDquQcwJNMaUboJCMEXWRDr+FrauApmbf+j/ao3crMQ3XpfZrIGsuz4ZTy5ZfH6NfQvn7+XK/eO5iwasJBS0ZS7S/0V+Wvcw3f/8MDs3hVkv5HEfw==:r5uCjCG7c8GfoUVPbaaXMMH3SGvBpf5FwHYrvQefb8k='
 
 function Get-ClaudePlain([Security.SecureString]$Secure) {
     $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
@@ -123,6 +128,48 @@ function Read-ClaudeChat([string]$Dir) {
     }
 }
 
+# --- Ключ под паролем: v1:шаги:соль:iv:шифр:подпись ---
+# Пароль -> PBKDF2-SHA256 (600 000 шагов, около секунды: подбор пароля так же медленный) -> 32 байта, из них два
+# ключа: AES-256-CBC для шифра и HMAC-SHA256 для подписи. Неверный пароль = подпись не сходится.
+function Get-ClaudeVaultKeys([Security.SecureString]$Password, [byte[]]$Salt, [int]$Iter) {
+    $pw = [Text.Encoding]::UTF8.GetBytes((Get-ClaudePlain $Password))
+    $kdf = [Security.Cryptography.Rfc2898DeriveBytes]::new($pw, $Salt, $Iter, [Security.Cryptography.HashAlgorithmName]::SHA256)
+    try { $master = $kdf.GetBytes(32) } finally { $kdf.Dispose(); [Array]::Clear($pw, 0, $pw.Length) }
+    $h = [Security.Cryptography.HMACSHA256]::new($master)
+    try { @{ Enc = $h.ComputeHash([Text.Encoding]::ASCII.GetBytes('enc')); Mac = $h.ComputeHash([Text.Encoding]::ASCII.GetBytes('mac')) } }
+    finally { $h.Dispose() }
+}
+function Get-ClaudeVaultMac([byte[]]$MacKey, [string]$Head) {
+    $h = [Security.Cryptography.HMACSHA256]::new($MacKey)
+    try { [Convert]::ToBase64String($h.ComputeHash([Text.Encoding]::ASCII.GetBytes($Head))) } finally { $h.Dispose() }
+}
+function Protect-ClaudeVault([Security.SecureString]$Key, [Security.SecureString]$Password, [int]$Iter = 600000) {
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $salt = New-Object byte[] 16; $iv = New-Object byte[] 16
+    $rng.GetBytes($salt); $rng.GetBytes($iv); $rng.Dispose()
+    $k = Get-ClaudeVaultKeys $Password $salt $Iter
+    $aes = [Security.Cryptography.Aes]::Create(); $aes.Key = $k.Enc; $aes.IV = $iv
+    $plain = [Text.Encoding]::UTF8.GetBytes((Get-ClaudePlain $Key))
+    try { $ct = $aes.CreateEncryptor().TransformFinalBlock($plain, 0, $plain.Length) }
+    finally { $aes.Dispose(); [Array]::Clear($plain, 0, $plain.Length) }
+    $head = 'v1:{0}:{1}:{2}:{3}' -f $Iter, [Convert]::ToBase64String($salt), [Convert]::ToBase64String($iv), [Convert]::ToBase64String($ct)
+    $head + ':' + (Get-ClaudeVaultMac $k.Mac $head)
+}
+# Возвращает ключ (SecureString) или $null, если пароль не подошёл. Бросает исключение, если тут не расшифровать.
+function Unprotect-ClaudeVault([string]$Vault, [Security.SecureString]$Password) {
+    $p = $Vault.Split(':')
+    if ($p.Count -ne 6 -or $p[0] -ne 'v1') { throw 'Ключ на сайте записан в непонятном виде.' }
+    $k = Get-ClaudeVaultKeys $Password ([Convert]::FromBase64String($p[2])) ([int]$p[1])
+    if ((Get-ClaudeVaultMac $k.Mac ($p[0..4] -join ':')) -ne $p[5]) { return $null }
+    $aes = [Security.Cryptography.Aes]::Create(); $aes.Key = $k.Enc; $aes.IV = [Convert]::FromBase64String($p[3])
+    $ct = [Convert]::FromBase64String($p[4])
+    try { $plain = $aes.CreateDecryptor().TransformFinalBlock($ct, 0, $ct.Length) } finally { $aes.Dispose() }
+    $s = New-Object Security.SecureString
+    foreach ($ch in [Text.Encoding]::UTF8.GetString($plain).ToCharArray()) { $s.AppendChar($ch) }
+    [Array]::Clear($plain, 0, $plain.Length)
+    $s.MakeReadOnly(); $s
+}
+
 # Один ответ Claude потоком: текст печатается по мере прихода. Esc — остановить ответ.
 # Возвращает @{ Text; In; Out; Cached; Stop } или бросает исключение.
 function Invoke-ClaudeStream([string]$Api, [Security.SecureString]$Key, [string]$Model, [object[]]$History, [int]$MaxTokens = 16000) {
@@ -180,7 +227,7 @@ function Invoke-ClaudeStream([string]$Api, [Security.SecureString]$Key, [string]
 
 function Start-ClaudeChat {
     param([string]$Api = 'https://api.anthropic.com', [string]$Model = '',
-          [string]$Dir = (Join-Path $env:LOCALAPPDATA 'ClaudeChat'))
+          [string]$Dir = (Join-Path $env:LOCALAPPDATA 'ClaudeChat'), [string]$Vault = $ClaudeChatVault)
     if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
         Write-Host 'PowerShell на этом ПК ограничен политикой организации: чат здесь не запустится. Нужен администратор этого ПК.' -ForegroundColor Red
         return
@@ -204,6 +251,29 @@ function Start-ClaudeChat {
             if ($code -ne 401) { return }   # нет связи, перегрузка, страна — ключ не виноват, не трогаю его
             Remove-Item -LiteralPath (Join-Path $Dir 'key.dat') -Force -ErrorAction SilentlyContinue
             Write-Host 'Сохранённый ключ стёр. Впиши новый.' -ForegroundColor Yellow
+        }
+    }
+    # Ключ на сайте под паролем владельца
+    if (-not $key -and $Vault) {
+        Write-Host 'Впиши пароль от ключа (символы видны звёздочками). Нет пароля — просто Enter, и вставишь сам ключ.'
+        for ($try = 1; $try -le 3 -and -not $key; $try++) {
+            $pw = Read-Host -AsSecureString 'Пароль'
+            if ($pw.Length -eq 0) { break }
+            Write-Host 'Проверяю пароль...' -ForegroundColor DarkGray
+            try { $v = Unprotect-ClaudeVault $Vault $pw }
+            catch { Write-Host 'Ключ на сайте здесь не расшифровать (слишком старая Windows?). Вставь сам ключ.' -ForegroundColor Yellow; break }
+            if (-not $v) { Write-Host 'Пароль не подошёл.' -ForegroundColor Yellow; continue }
+            try { $ids = Get-ClaudeModels $Api $v; $key = $v }
+            catch {
+                Write-Host (Get-ClaudeError $_ $Api) -ForegroundColor Red
+                if ((Get-ClaudeStatus $_) -ne 401) { return }
+                Write-Host 'Пароль верный, но ключ на сайте уже не действует: выложи новый (publish.ps1 -Chat -Key) или вставь ключ сам.' -ForegroundColor Yellow
+                break
+            }
+        }
+        if ($key) {
+            Save-ClaudeKey $Dir $key
+            Write-Host 'Пароль подошёл. Ключ сохранён на этом ПК зашифрованным: пароль больше не спросит. Стереть: /forget' -ForegroundColor Cyan
         }
     }
     if (-not $key) {
