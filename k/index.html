@@ -18,7 +18,7 @@ $ClaudeChatSystem = @'
 '@
 
 # Ключ под паролем. Пусто — на сайте ключа нет. Заполняет только publish.ps1 -Chat -Key при выкладке.
-$ClaudeChatVault = 'v1:600000:9jsEI8+Lc7P6kVOXD6F98Q==:IV6q8c5XBVzZKgoHo5ETzg==:HpZBTadYwqchLwux+pyX/35s22f0ZkP0gzmop5UHlQ/cEibrtBUT6matSoPo/mYPQd88zaknYs3kySm7YlW3eMqmlCbo0Q8ydTVuZcUuqCEJS21eA1vu5SzqBBYXEHbiEmjTHOzKgvt468WgZzaHCw==:lq0WWf9Upa72X0J1nkPw26qCW7VFEQi6aVUF6r5uBt8='
+$ClaudeChatVault = 'v1:600000:9XCYOiaz21fTgaT0I07m3Q==:v9wwC/bFc001+GO2FeVShg==:t1tSmvmkR2f5a0fTKSu8lIPCa+LZGCJIDEHqFXJuBRx47ct5hm3EJTI2Fx9aJbEmdOjkjTDKrikqkbPd0q825O4ribZ/hKgdKzIKCNdnmYdlRarD5XO5ZzS4qIvGnvp/8sNt/S96PcMeu/DbN9dBsw==:/a+Wx6zvIDrjYzdtpy/PzOClHHuY6zoRmzfI9E3rKsw='
 
 function Get-ClaudePlain([Security.SecureString]$Secure) {
     $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
